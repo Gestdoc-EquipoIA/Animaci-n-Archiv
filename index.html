@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Galería 3D AR</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, sans-serif; color: #fff; }
+  #video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #three { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  #ui { position: fixed; left: 0; right: 0; bottom: 24px; text-align: center; pointer-events: none; padding: 0 12px; }
+  #status { display: inline-block; background: rgba(0,0,0,.6); padding: 10px 16px; border-radius: 999px; font-size: 15px; }
+  button { font-size: 15px; padding: 10px 16px; border: 0; border-radius: 10px; background: #4f7cff; color: #fff; }
+  #tools { position: fixed; top: 16px; right: 16px; display: none; flex-direction: column; gap: 8px; z-index: 5; }
+  #menuBtn { position: fixed; top: 16px; left: 16px; z-index: 5; display: none; background: rgba(0,0,0,.6); }
+
+  #menu { position: fixed; inset: 0; z-index: 10; background: #111; overflow-y: auto; padding: 24px 16px 40px; }
+  #menu h2 { margin: 0 0 4px; text-align: center; }
+  #menu p { margin: 0 0 20px; text-align: center; color: #aaa; font-size: 14px; }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; max-width: 700px; margin: 0 auto; }
+  .card { background: #1d1f26; border-radius: 14px; overflow: hidden; text-align: center; cursor: pointer; border: 2px solid transparent; }
+  .card:active { border-color: #4f7cff; }
+  .thumb { aspect-ratio: 1; display: flex; align-items: center; justify-content: center; font-size: 48px;
+           background: linear-gradient(135deg, #2a3350, #1a1d28); }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .name { padding: 10px 8px; font-size: 15px; }
+  #closeMenu { display: none; margin: 20px auto 0; }
+</style>
+</head>
+<body>
+
+<video id="video" playsinline muted autoplay></video>
+<canvas id="three"></canvas>
+<button id="menuBtn">☰ Modelos</button>
+<div id="tools">
+  <button id="autoBtn">Giro automático: NO</button>
+  <button id="centerBtn">Traer al frente</button>
+</div>
+<div id="ui"><span id="status"></span></div>
+
+<div id="menu">
+  <h2>Elige un modelo 3D</h2>
+  <p>Se mostrará sobre la cámara. Gíralo con el dedo y mueve el teléfono para mirar alrededor.</p>
+  <div id="grid">Cargando lista…</div>
+  <div style="text-align:center"><button id="closeMenu">Cerrar</button></div>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+/* ======================= CONFIGURACIÓN =======================
+   CARPETA: carpeta del repositorio donde subes tus .glb.
+   La app busca SOLA todos los .glb de esa carpeta en GitHub.
+   Si pones una imagen con el mismo nombre (avion.jpg / avion.png)
+   se usa como miniatura en el menú.
+
+   MODELOS: lista manual, por si la búsqueda automática falla
+   (por ejemplo si pruebas fuera de GitHub Pages).               */
+const CARPETA = 'modelos';
+const MODELOS = [
+  // { nombre: 'Avión', archivo: 'modelos/avion.glb', imagen: 'modelos/avion.jpg' },
+];
+const PROPELLER_NAMES = ['helice', 'hélice', 'elice', 'propeller', 'prop'];
+const MODEL_SIZE = 1.0;      // tamaño del modelo en metros
+const DISTANCIA  = 2.0;      // a cuántos metros aparece delante del teléfono
+/* ============================================================ */
+
+const $ = id => document.getElementById(id);
+const video = $('video'), status = $('status');
+
+/* ---------- 1. Buscar los modelos en GitHub ---------- */
+function prettyName(file) {
+  const n = file.replace(/\.(glb|gltf)$/i, '').replace(/[-_]+/g, ' ');
+  return n.charAt(0).toUpperCase() + n.slice(1);
+}
+
+async function findModels() {
+  // En GitHub Pages la dirección es usuario.github.io/repositorio/
+  const host = location.hostname;
+  if (host.endsWith('.github.io')) {
+    const user = host.split('.')[0];
+    const parts = location.pathname.split('/').filter(Boolean);
+    const repo = (parts[0] && !parts[0].includes('.')) ? parts[0] : host;   // repo usuario.github.io
+    try {
+      const r = await fetch(`https://api.github.com/repos/${user}/${repo}/contents/${CARPETA}`);
+      if (r.ok) {
+        const files = await r.json();
+        const imgs = {};
+        files.filter(f => /\.(jpe?g|png|webp)$/i.test(f.name))
+             .forEach(f => imgs[f.name.replace(/\.[^.]+$/, '').toLowerCase()] = f.path);
+        const found = files.filter(f => /\.(glb|gltf)$/i.test(f.name)).map(f => ({
+          nombre: prettyName(f.name),
+          archivo: f.path,
+          imagen: imgs[f.name.replace(/\.[^.]+$/, '').toLowerCase()] || null,
+        }));
+        if (found.length) return found;
+      }
+    } catch (e) { console.warn('No se pudo leer GitHub', e); }
+  }
+  return MODELOS;
+}
+
+function buildMenu(list) {
+  const grid = $('grid');
+  if (!list.length) {
+    grid.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:#aaa">
+      No encontré modelos. Sube tus archivos .glb a la carpeta <b>${CARPETA}/</b> del repositorio.</div>`;
+    return;
+  }
+  grid.innerHTML = '';
+  list.forEach(m => {
+    const c = document.createElement('div');
+    c.className = 'card';
+    c.innerHTML = `<div class="thumb">${m.imagen ? `<img src="${m.imagen}" alt="">` : '✈️'}</div>
+                   <div class="name"></div>`;
+    c.querySelector('.name').textContent = m.nombre;
+    c.onclick = () => choose(m);
+    grid.appendChild(c);
+  });
+}
+
+/* ---------- 2. Escena 3D transparente sobre la cámara ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: $('three'), alpha: true, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene  = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.01, 100);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.4));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(2, 3, 2); scene.add(sun);
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+/* ---------- 3. Giroscopio: mover el teléfono = mirar alrededor ---------- */
+let orientation = null, hasGyro = false;
+const zee = new THREE.Vector3(0, 0, 1), euler = new THREE.Euler();
+const q0 = new THREE.Quaternion(), q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+addEventListener('deviceorientation', e => { if (e.alpha != null) { hasGyro = true; orientation = e; } });
+
+function applyGyro() {
+  if (!orientation) return;
+  const d = THREE.MathUtils.degToRad;
+  euler.set(d(orientation.beta), d(orientation.alpha), -d(orientation.gamma), 'YXZ');
+  camera.quaternion.setFromEuler(euler);
+  camera.quaternion.multiply(q1);
+  const ang = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+  camera.quaternion.multiply(q0.setFromAxisAngle(zee, -d(ang)));
+}
+
+/* ---------- 4. Permisos (cámara + movimiento), una sola vez ---------- */
+let started = false;
+async function startSensors() {
+  if (started) return;
+  started = true;
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function')
+      await DeviceOrientationEvent.requestPermission();   // iPhone
+  } catch (e) {}
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    await video.play();
+  } catch (e) {
+    // sin cámara: se ve el modelo sobre fondo oscuro
+    document.body.style.background = 'radial-gradient(circle, #2a3350, #0b0c10)';
+  }
+  requestAnimationFrame(loop);
+}
+
+/* ---------- 5. Cargar y mostrar el modelo elegido ---------- */
+const loader = new GLTFLoader();
+const cache = {};
+let anchor = null, turntable = null, mixer = null, propellers = [], born = 0;
+let rotY = 0, rotX = 0, velY = 0, zoom = 1, autoRotate = false;
+const clock = new THREE.Clock();
+
+function loadModel(url) {
+  if (cache[url]) return Promise.resolve(cache[url]);
+  return new Promise((resolve, reject) => {
+    loader.load(url,
+      gltf => { cache[url] = gltf; resolve(gltf); },
+      xhr => { if (xhr.total) status.textContent = 'Cargando… ' + Math.round(xhr.loaded / xhr.total * 100) + '%'; },
+      reject);
+  });
+}
+
+function placeInFront() {
+  const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  anchor.position.copy(forward.multiplyScalar(DISTANCIA));
+  anchor.rotation.set(0, Math.atan2(anchor.position.x, anchor.position.z) + Math.PI, 0);
+}
+
+async function choose(m) {
+  $('menu').style.display = 'none';
+  $('menuBtn').style.display = 'block';
+  history.replaceState(null, '', '?m=' + encodeURIComponent(m.archivo));   // enlace directo a este modelo
+  await startSensors();
+  await new Promise(r => setTimeout(r, 300));   // dar tiempo al giroscopio para su primera lectura
+  status.textContent = 'Cargando ' + m.nombre + '…';
+
+  let gltf;
+  try { gltf = await loadModel(m.archivo); }
+  catch (e) { status.textContent = 'No se pudo cargar ' + m.archivo; return; }
+
+  if (anchor) scene.remove(anchor);
+  const model = gltf.scene.clone(true);
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3()).length() || 1;
+  model.position.sub(box.getCenter(new THREE.Vector3()));
+  const fit = new THREE.Group(); fit.add(model); fit.scale.setScalar(MODEL_SIZE / size);
+  turntable = new THREE.Group(); turntable.add(fit);
+  anchor = new THREE.Group(); anchor.add(turntable);
+  placeInFront();
+  scene.add(anchor);
+
+  mixer = null; propellers = [];
+  if (gltf.animations && gltf.animations.length) {
+    mixer = new THREE.AnimationMixer(model);
+    gltf.animations.forEach(c => mixer.clipAction(c).play());
+  } else {
+    model.traverse(o => {
+      const n = (o.name || '').toLowerCase();
+      if (PROPELLER_NAMES.some(k => n.includes(k))) propellers.push(o);
+    });
+  }
+
+  rotY = 0; rotX = 0; velY = 0; zoom = 1; born = performance.now();
+  $('tools').style.display = 'flex';
+  status.textContent = m.nombre + ' · desliza para girar 360° · pellizca para acercar';
+}
+
+/* ---------- 6. Gestos: girar 360° con un dedo, zoom con dos ---------- */
+const pointers = new Map();
+let lastX = 0, lastY = 0, lastT = 0, pinchStart = 0, zoomStart = 1;
+const canvas = renderer.domElement;
+
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  lastX = e.clientX; lastY = e.clientY; lastT = performance.now(); velY = 0;
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    pinchStart = Math.hypot(a.x - b.x, a.y - b.y); zoomStart = zoom;
+  }
+});
+canvas.addEventListener('pointermove', e => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    zoom = THREE.MathUtils.clamp(zoomStart * Math.hypot(a.x - b.x, a.y - b.y) / pinchStart, 0.3, 4);
+    return;
+  }
+  const dx = e.clientX - lastX, dy = e.clientY - lastY, now = performance.now();
+  rotY += dx * 0.01;
+  rotX = THREE.MathUtils.clamp(rotX + dy * 0.01, -Math.PI / 2, Math.PI / 2);
+  velY = dx * 0.01 / Math.max(1, now - lastT) * 16;
+  lastX = e.clientX; lastY = e.clientY; lastT = now;
+});
+const up = e => { pointers.delete(e.pointerId); if (pointers.size === 1) { const p = [...pointers.values()][0]; lastX = p.x; lastY = p.y; } };
+canvas.addEventListener('pointerup', up);
+canvas.addEventListener('pointercancel', up);
+canvas.addEventListener('wheel', e => { zoom = THREE.MathUtils.clamp(zoom * (e.deltaY < 0 ? 1.1 : 0.9), 0.3, 4); });
+
+/* ---------- 7. Botones ---------- */
+$('autoBtn').onclick = () => {
+  autoRotate = !autoRotate;
+  $('autoBtn').textContent = 'Giro automático: ' + (autoRotate ? 'SÍ' : 'NO');
+};
+$('centerBtn').onclick = () => { if (anchor) placeInFront(); };
+$('menuBtn').onclick = () => { $('menu').style.display = 'block'; $('closeMenu').style.display = anchor ? 'inline-block' : 'none'; };
+$('closeMenu').onclick = () => { $('menu').style.display = 'none'; };
+
+/* ---------- 8. Bucle principal ---------- */
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = clock.getDelta();
+  if (hasGyro) applyGyro();
+  if (mixer) mixer.update(dt);
+  propellers.forEach(p => p.rotation.z += dt * 25);   // cambia z por x o y si la hélice gira mal
+
+  if (turntable) {
+    if (autoRotate) rotY += dt * 0.8;
+    else if (!pointers.size && Math.abs(velY) > 0.0005) { rotY += velY; velY *= 0.95; }
+    turntable.rotation.set(rotX, rotY, 0, 'YXZ');
+    const t = (now - born) / 1000, s = Math.min(1, t / 0.6);
+    const pop = 1 - Math.pow(1 - s, 3) * Math.cos(s * 6);
+    turntable.scale.setScalar(Math.max(0.001, pop * zoom));
+    turntable.position.y = Math.sin(t * 2) * 0.05;
+  }
+  renderer.render(scene, camera);
+}
+
+/* ---------- Inicio ---------- */
+const models = await findModels();
+buildMenu(models);
+
+// Si la página se abre con ?m=modelos/avion.glb (por ejemplo desde un QR),
+// se muestra un botón para abrir ese modelo directamente.
+const direct = new URLSearchParams(location.search).get('m');
+if (direct) {
+  const m = models.find(x => x.archivo === direct) || { nombre: prettyName(direct.split('/').pop()), archivo: direct };
+  $('menu').querySelector('p').innerHTML = '';
+  const b = document.createElement('button');
+  b.textContent = 'Ver ' + m.nombre;
+  b.style.cssText = 'display:block;margin:0 auto 20px;font-size:18px;padding:14px 28px';
+  b.onclick = () => choose(m);       // el toque es necesario para pedir permisos
+  $('menu').querySelector('p').appendChild(b);
+}
+</script>
+</body>
+</html>
