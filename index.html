@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Avión AR</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, sans-serif; }
+  #video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #three { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  #ui { position: fixed; left: 0; right: 0; bottom: 24px; text-align: center; color: #fff; pointer-events: none; padding: 0 12px; }
+  #status { display: inline-block; background: rgba(0,0,0,.6); padding: 10px 16px; border-radius: 999px; font-size: 15px; }
+  #frame { position: fixed; top: 50%; left: 50%; width: 60vmin; height: 60vmin; transform: translate(-50%,-50%);
+           border: 3px solid rgba(255,255,255,.85); border-radius: 18px; box-shadow: 0 0 0 9999px rgba(0,0,0,.25);
+           pointer-events: none; transition: opacity .4s; }
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+           background: #111; color: #fff; gap: 18px; z-index: 10; padding: 24px; text-align: center; }
+  button { font-size: 15px; padding: 10px 16px; border: 0; border-radius: 10px; background: #4f7cff; color: #fff; }
+  #startBtn { font-size: 18px; padding: 14px 28px; }
+  #tools { position: fixed; top: 16px; right: 16px; display: none; flex-direction: column; gap: 8px; z-index: 5; }
+  #pick { position: fixed; top: 16px; left: 16px; z-index: 5; background: rgba(0,0,0,.6); color: #fff;
+          padding: 10px 14px; border-radius: 10px; font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="start">
+  <h2>Escáner QR + Avión 3D</h2>
+  <p>Permite el uso de la cámara y del movimiento del teléfono.</p>
+  <button id="startBtn">Empezar</button>
+</div>
+
+<video id="video" playsinline muted autoplay></video>
+<canvas id="three"></canvas>
+<div id="frame"></div>
+<label id="pick">Cargar mi .glb <input id="file" type="file" accept=".glb,.gltf" style="display:none"></label>
+<div id="tools">
+  <button id="autoBtn">Giro automático: NO</button>
+  <button id="centerBtn">Traer al frente</button>
+  <button id="resetBtn">Escanear otro</button>
+</div>
+<div id="ui"><span id="status">Apunta a un código QR</span></div>
+
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+/* ======================= CONFIGURACIÓN =======================
+   MODEL_URL: tu modelo, en la misma carpeta que este index.html.
+   QR_MODELOS: si quieres que cada QR cargue un modelo distinto,
+   pon aquí el texto del QR y el archivo. Si el QR no está en la
+   lista y ACEPTAR_CUALQUIER_QR es true, carga MODEL_URL.          */
+const MODEL_URL = 'avion.glb';
+const QR_MODELOS = {
+  // 'AVION-001': 'avion.glb',
+  // 'HELI-001':  'helicoptero.glb',
+};
+const ACEPTAR_CUALQUIER_QR = true;
+const PROPELLER_NAMES = ['helice', 'hélice', 'elice', 'propeller', 'prop'];
+const MODEL_SIZE = 1.0;      // tamaño del modelo en metros
+const DISTANCIA  = 2.0;      // a cuántos metros aparece delante del teléfono
+/* ============================================================ */
+
+const $ = id => document.getElementById(id);
+const video = $('video'), status = $('status'), frame = $('frame');
+
+/* ---------- Escena 3D transparente sobre la cámara ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: $('three'), alpha: true, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene  = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.01, 100);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.4));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(2, 3, 2); scene.add(sun);
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+/* ---------- Giroscopio: mover el teléfono = mirar alrededor ---------- */
+let orientation = null, hasGyro = false;
+const zee = new THREE.Vector3(0, 0, 1), euler = new THREE.Euler();
+const q0 = new THREE.Quaternion(), q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+addEventListener('deviceorientation', e => { if (e.alpha != null) { hasGyro = true; orientation = e; } });
+
+function applyGyro() {
+  if (!orientation) return;
+  const d = THREE.MathUtils.degToRad;
+  euler.set(d(orientation.beta), d(orientation.alpha), -d(orientation.gamma), 'YXZ');
+  camera.quaternion.setFromEuler(euler);
+  camera.quaternion.multiply(q1);
+  const ang = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+  camera.quaternion.multiply(q0.setFromAxisAngle(zee, -d(ang)));
+}
+
+/* ---------- Carga del modelo 3D (se hace AL ESCANEAR) ---------- */
+const loader = new GLTFLoader();
+const cache = {};          // url -> { scene, animations }
+
+function loadModel(url) {
+  if (cache[url]) return Promise.resolve(cache[url]);
+  return new Promise((resolve, reject) => {
+    loader.load(url,
+      gltf => { cache[url] = gltf; resolve(gltf); },
+      xhr => { if (xhr.total) status.textContent = 'Cargando diseño 3D… ' + Math.round(xhr.loaded / xhr.total * 100) + '%'; },
+      reject);
+  });
+}
+
+// Modelo elegido con el botón "Cargar mi .glb" (para pruebas)
+let localModelUrl = null;
+$('file').addEventListener('change', e => {
+  const f = e.target.files[0]; if (!f) return;
+  localModelUrl = URL.createObjectURL(f);
+  status.textContent = 'Modelo "' + f.name + '" listo. Escanea un QR';
+});
+
+/* ---------- Objeto en escena ----------
+   anchor   = punto fijo en el espacio (delante del teléfono)
+   turntable = plato giratorio: lo giras 360° con el dedo        */
+let anchor = null, turntable = null, mixer = null, propellers = [], born = 0;
+let rotY = 0, rotX = 0, velY = 0, zoom = 1, autoRotate = false;
+const clock = new THREE.Clock();
+
+function placeInFront() {
+  const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  anchor.position.copy(forward.multiplyScalar(DISTANCIA));
+  // que mire hacia la cámara pero se mantenga "derecho" (sin inclinarse)
+  anchor.rotation.set(0, Math.atan2(anchor.position.x, anchor.position.z) + Math.PI, 0);
+}
+
+async function spawn(url) {
+  status.textContent = 'Cargando diseño 3D…';
+  let gltf;
+  try { gltf = await loadModel(url); }
+  catch (e) {
+    status.textContent = 'No se pudo cargar ' + url + '. Revisa el nombre del archivo.';
+    scanning = true; return;
+  }
+
+  if (anchor) scene.remove(anchor);
+  const model = gltf.scene.clone(true);
+
+  // centrar y escalar
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3()).length() || 1;
+  model.position.sub(box.getCenter(new THREE.Vector3()));
+  const fit = new THREE.Group(); fit.add(model); fit.scale.setScalar(MODEL_SIZE / size);
+
+  turntable = new THREE.Group(); turntable.add(fit);
+  anchor = new THREE.Group(); anchor.add(turntable);
+  placeInFront();
+  scene.add(anchor);
+
+  // animaciones del archivo (hélice hecha en Blender)
+  mixer = null; propellers = [];
+  if (gltf.animations && gltf.animations.length) {
+    mixer = new THREE.AnimationMixer(model);
+    gltf.animations.forEach(c => mixer.clipAction(c).play());
+  } else {
+    model.traverse(o => {
+      const n = (o.name || '').toLowerCase();
+      if (PROPELLER_NAMES.some(k => n.includes(k))) propellers.push(o);
+    });
+  }
+
+  rotY = 0; rotX = 0; velY = 0; zoom = 1; born = performance.now();
+  frame.style.opacity = 0;
+  $('tools').style.display = 'flex';
+  status.textContent = 'Desliza el dedo para girarlo 360° · pellizca para acercar';
+}
+
+/* ---------- Gestos: girar 360° con un dedo, zoom con dos ---------- */
+const pointers = new Map();
+let lastX = 0, lastY = 0, lastT = 0, pinchStart = 0, zoomStart = 1;
+const canvas = renderer.domElement;
+
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  lastX = e.clientX; lastY = e.clientY; lastT = performance.now(); velY = 0;
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    pinchStart = Math.hypot(a.x - b.x, a.y - b.y); zoomStart = zoom;
+  }
+});
+canvas.addEventListener('pointermove', e => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) {                         // zoom
+    const [a, b] = [...pointers.values()];
+    zoom = THREE.MathUtils.clamp(zoomStart * Math.hypot(a.x - b.x, a.y - b.y) / pinchStart, 0.3, 4);
+    return;
+  }
+  const dx = e.clientX - lastX, dy = e.clientY - lastY, now = performance.now();
+  rotY += dx * 0.01;                                 // horizontal: vuelta completa
+  rotX = THREE.MathUtils.clamp(rotX + dy * 0.01, -Math.PI / 2, Math.PI / 2); // vertical: ver por arriba / abajo
+  velY = dx * 0.01 / Math.max(1, now - lastT) * 16;  // inercia al soltar
+  lastX = e.clientX; lastY = e.clientY; lastT = now;
+});
+const up = e => { pointers.delete(e.pointerId); if (pointers.size === 1) { const p = [...pointers.values()][0]; lastX = p.x; lastY = p.y; } };
+canvas.addEventListener('pointerup', up);
+canvas.addEventListener('pointercancel', up);
+canvas.addEventListener('wheel', e => { zoom = THREE.MathUtils.clamp(zoom * (e.deltaY < 0 ? 1.1 : 0.9), 0.3, 4); });
+
+/* ---------- Botones ---------- */
+$('autoBtn').onclick = () => {
+  autoRotate = !autoRotate;
+  $('autoBtn').textContent = 'Giro automático: ' + (autoRotate ? 'SÍ' : 'NO');
+};
+$('centerBtn').onclick = () => { if (anchor) placeInFront(); };
+$('resetBtn').onclick = () => {
+  if (anchor) scene.remove(anchor);
+  anchor = turntable = mixer = null; propellers = [];
+  scanning = true; frame.style.opacity = 1; $('tools').style.display = 'none';
+  status.textContent = 'Apunta a un código QR';
+};
+
+/* ---------- Escaneo de QR ---------- */
+const scanCanvas = document.createElement('canvas');
+const scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
+const detector = ('BarcodeDetector' in window) ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
+let scanning = true, lastScan = 0, busy = false;
+
+function modelForQR(text) {
+  if (localModelUrl) return localModelUrl;
+  if (QR_MODELOS[text]) return QR_MODELOS[text];
+  return ACEPTAR_CUALQUIER_QR ? MODEL_URL : null;
+}
+
+async function scanFrame(now) {
+  if (!scanning || busy || now - lastScan < 200 || video.readyState < 2) return;
+  lastScan = now; busy = true;
+  let text = null;
+  try {
+    if (detector) {
+      const codes = await detector.detect(video);
+      if (codes.length) text = codes[0].rawValue;
+    } else if (window.jsQR) {
+      const w = 480, h = Math.round(w * video.videoHeight / video.videoWidth);
+      scanCanvas.width = w; scanCanvas.height = h;
+      scanCtx.drawImage(video, 0, 0, w, h);
+      const code = jsQR(scanCtx.getImageData(0, 0, w, h).data, w, h);
+      if (code) text = code.data;
+    }
+  } catch (e) {}
+  busy = false;
+
+  if (text) {
+    const url = modelForQR(text);
+    if (!url) { status.textContent = 'Este QR no es válido'; return; }
+    scanning = false;
+    navigator.vibrate && navigator.vibrate(80);
+    spawn(url);
+  }
+}
+
+/* ---------- Bucle principal ---------- */
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = clock.getDelta();
+  if (hasGyro) applyGyro();
+  scanFrame(now);
+
+  if (mixer) mixer.update(dt);
+  propellers.forEach(p => p.rotation.z += dt * 25);   // cambia z por x o y si la hélice gira mal
+
+  if (turntable) {
+    if (autoRotate) rotY += dt * 0.8;
+    else if (!pointers.size && Math.abs(velY) > 0.0005) { rotY += velY; velY *= 0.95; }
+    turntable.rotation.set(rotX, rotY, 0, 'YXZ');
+
+    const t = (now - born) / 1000, s = Math.min(1, t / 0.6);
+    const pop = 1 - Math.pow(1 - s, 3) * Math.cos(s * 6);
+    turntable.scale.setScalar(Math.max(0.001, pop * zoom));
+    turntable.position.y = Math.sin(t * 2) * 0.05;     // flota como si volara
+  }
+  renderer.render(scene, camera);
+}
+
+/* ---------- Arranque ---------- */
+$('startBtn').onclick = async () => {
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function')
+      await DeviceOrientationEvent.requestPermission();   // iPhone
+  } catch (e) {}
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    await video.play();
+  } catch (e) {
+    alert('No se pudo abrir la cámara. La página debe abrirse con https://'); return;
+  }
+  $('start').remove();
+  requestAnimationFrame(loop);
+};
+</script>
+</body>
+</html>
